@@ -1,0 +1,6 @@
+NV_DMA_EVO_PUSH_BUFFER_SIZE = 4096
+NV_DMA_EVO_PUSH_BUFFER_PAD_SIZE = 48
+NV_DMA_PUSHER_CHASE_PAD = 5
+offset_max = 4048  (the GET value 4048 in the log equals this clamp value: True)
+PUT 4036: PUT + CHASE_PAD*4 = 4056 >= GET(clamped) 4048 -> fifo_free_count = 0 forever: True
+PUT 4040: PUT + CHASE_PAD*4 = 4060 >= GET(clamped) 4048 -> fifo_free_count = 0 forever: True
