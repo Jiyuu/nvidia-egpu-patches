@@ -1,0 +1,24 @@
+# Incident timeline selected/computed from local raw logs (2026-12-31).
+# Times: local wall-clock, second resolution. Offsets from Link Down.
+# event | time | offset from Link Down (s)
+pciehp Link Down (00:01.1) | 14:00:24 | +0
+pciehp Card not present (00:01.1) | 14:00:24 | +0
+Thunderbolt device disconnected | 14:00:24 | +0
+Xid 79 on 03:00 | 14:00:24 | +0
+nvidia-drm Removing device | 14:00:24 | +0
+nvidia-drm Unloading driver | 14:00:24 | +0
+Thunderbolt dock found again | 14:00:25 | +1
+KWin primary GPU removed | 14:00:24 | +0
+first progress error | 14:00:29 | +5
+last progress error in saved capture | 14:30:09 | +1785
+pciehp Card present / Link Up on 00:01.1 after drop | not found in saved capture | -
+
+# Total progress errors in saved capture: 357; median interval 5 s.
+# Errors through 14:29:59: 355. The saved capture continues to 14:30:09.
+# Process snapshot (PID, state, CPU%, elapsed, wait channel, command; capture time not recorded):
+    211 R     2.5    19:18:39 -                              irq/34-pciehp
+   4561 Sl    0.8    19:16:58 -                              kwin_wayland
+# User-journal excerpt (hostname removed):
+2026-12-31T14:00:24 kwin_wayland[4561]: Primary GPU /dev/dri/renderD130 was removed
+# User observation: dock power loss; KWin survived; PCIe did not re-enumerate; reboot required.
+# nvEvoMakeRoom attribution follows the repeated error signature and source analysis; no new stack dump is in this capture.

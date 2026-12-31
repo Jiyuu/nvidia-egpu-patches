@@ -1,5 +1,5 @@
 # Upstream driver checkout (work tree for the patches; patches are exported to patches/)
-/ogkm/
+/ogkm*/
 # Third-party reference material (AUR patch, upstream PR diffs, committee raw reviews) - not redistributed here
 /ref/
 # Build logs
@@ -8,3 +8,7 @@
 /private/
 __pycache__/
 *.pyc
+# Raw committee code reviews (may contain local paths); summarized in docs/
+/reviews-raw/
+# Local executor task files
+/.codex/

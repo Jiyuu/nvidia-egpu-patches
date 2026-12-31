@@ -1,0 +1,21 @@
+# Sanitized kernel-journal excerpt, selected from local raw logs (2026-12-31).
+# Stock driver 620.85.02. Times: local wall-clock, second resolution.
+# Hostname column removed; only drop/removal/TB discovery and progress-error lines selected.
+# Progress-error lines in saved capture: 357; first 14:00:29; last 14:30:09.
+# Median interval: 5 s. First 3 and last error shown; 353 intervening errors omitted.
+
+2026-12-31T14:00:24 kernel: pcieport 0000:00:01.1: pciehp: Slot(0): Link Down
+2026-12-31T14:00:24 kernel: thunderbolt 0-0:2.1: retimer disconnected
+2026-12-31T14:00:24 kernel: pcieport 0000:00:01.1: pciehp: Slot(0): Card not present
+2026-12-31T14:00:24 kernel: thunderbolt 0-2:1.1: retimer disconnected
+2026-12-31T14:00:24 kernel: thunderbolt 0-2: device disconnected
+2026-12-31T14:00:24 kernel: NVRM: Xid (PCI:0000:03:00): 79, GPU has fallen off the bus.
+2026-12-31T14:00:24 kernel: [drm] [nvidia-drm] [GPU ID 0x00000300] Removing device
+2026-12-31T14:00:24 kernel: [drm] [nvidia-drm] [GPU ID 0x00000300] Unloading driver
+2026-12-31T14:00:25 kernel: thunderbolt 0-2: new device found, vendor=0x31 device=0x704d
+
+2026-12-31T14:00:29 kernel: nvidia-modeset: ERROR: GPU:1: Error while waiting for GPU progress: 0x0000ca7d:0 2:0:4048:4032
+2026-12-31T14:00:34 kernel: nvidia-modeset: ERROR: GPU:1: Error while waiting for GPU progress: 0x0000ca7d:0 2:0:4048:4032
+2026-12-31T14:00:39 kernel: nvidia-modeset: ERROR: GPU:1: Error while waiting for GPU progress: 0x0000ca7d:0 2:0:4048:4032
+# 353 repeated progress-error lines omitted.
+2026-12-31T14:30:09 kernel: nvidia-modeset: ERROR: GPU:1: Error while waiting for GPU progress: 0x0000ca7d:0 2:0:4048:4032

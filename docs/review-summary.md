@@ -1,135 +1,102 @@
-# Committee reviews: PR #985 and PR #981
+# Review history
 
-Before writing any code, two third-party patch sets were reviewed by a committee of three AI reviewers on different
-model families (Gemini through Antigravity, GPT through the Codex CLI, Claude Opus), chaired by a fourth session. Each
-review had two rounds: round 1 blind, round 2 cross-checking the other reviewers' claims in the code. Nothing was
-built or run during the reviews. The raw reviews are not published here; this is a summary.
+Reviews used three model families (AGY/Gemini, Codex and Claude Opus), with independent Claude Fable passes.
+Raw reviews stay private. This summary uses the local review briefs and verdict files; the exported patches define
+the final state. Review approvals and userspace models do not establish hardware correctness.
 
-Both reviews took place on 2026-12-30.
+## Initial design reviews (2026-12-30)
 
-**Which tree the line numbers refer to.**
-- **"P"** = pristine 620.85.02 (what our patches apply to). Verified for this summary.
-- **"T"** = 620.85.02 with the AUR `nvidia-open-egpu-dkms` 620.85.02-2 patch 160 applied (the packaged form of PR #985).
-  Lines added by patch 160 exist only there. These numbers are copied from the reviews.
+The committee reviewed PR #985/AUR patch 160 and PR #981 in two rounds each: initial review, then cross-checking.
+The unanimous decision was to write fresh patches on **620.85.02** rather than install either proposal as-is.
 
-## 1. Review 1: PR #985 / AUR patch 160 ("Thunderbolt eGPU better hot-unplug support")
+PR #985 supplied useful loss-handling ideas but its packaged variant had confirmed blockers:
 
-### Verdict (unanimous)
-- **Do not install AUR patch 160 as-is.**
-- It does fix the freeze itself: the removal path skips the console restore and the `nvEvoMakeRoom` loop, so
-  `nvkms_lock` is released.
-- But it has blockers (below), it is a substantive rebase rather than a mechanical one, and it brings unrelated
-  behaviour changes. Write a fresh, small patch instead.
-- Skip the AUR hotplug script and udev rule. The packaged modprobe blacklist is driver-wide (it would break the
-  internal GPU at boot), and the script SIGKILLs GPU clients.
-- Exclude AUR extras 180, 190, 200, 210 (BAR1 mapping and ReBAR changes for problems we have not seen).
+| Finding | Consequence / adopted requirement |
+|---|---|
+| B1: failed reservation still writes a method | Push-buffer overrun and count underflow; propagate failure before writing. |
+| B2: replug resets the global RM client | Healthy GPU objects can be destroyed; retain the global client and free per-device objects only. |
+| Suspend/resume visits retained lost objects | Hardware access after loss; skip lost devices and release their final references. |
+| In-flight commits, flip waits and late callbacks | KAPI/CRTC use after free; close admission, wake waiters and drain readers/callbacks. |
+| #1569 master set/drop | Guard NULL private/KAPI state with fbdev on and off. |
+| External-only tracking and stale keyed puts | Internal-GPU loss and replug are unsafe; track every lost generation. |
 
-Size, measured by the reviewers with a script: AUR 160 is 77 files, +1868/−254. PR #985 head is 67 files, +1527/−166.
-Ten files exist only in AUR 160 (eight of them in RM). By component: nvkms 19 files +557/−38, RM 30 files +511/−98,
-nvidia.ko Linux glue 8 files +357/−61, nvidia-drm 8 files +261/−22, UVM 12 files +182/−35.
+The AUR PM-lock bypass, global gating, `intr.c` property writes, Xid suppression and UVM transient-AER treatment were
+excluded. PR #1690 provided the DRM lifetime model; PR #1688 RM fast-fail remains deferred.
 
-### Confirmed blockers
+PR #981 mixed classification with unrelated timeout/polling/BAR changes. Its `offsetof` test on an
+`is_thunderbolt` bit-field cannot work, and its hunks misapplied on this release. The topology helper was retained
+as an idea; its stability changes were rejected. Final A directly uses the Linux 7.x helper for reporting.
+An all-ones read alone was ultimately kept as a retry, rather than proof of permanent loss. Earlier proposals for
+external-policy changes and force-external controls were superseded by A's later narrowing.
 
-| ID | Problem | Where | Status |
-|---|---|---|---|
-| **B1** | **Push-buffer overrun.** Patch 160 adds early exits to `nvEvoMakeRoom` (GPU lost, GET = 0xFFFFFFFF, five 5 s timeouts) that return without making room. The caller `nvDmaSetStartEvoMethod` still writes the method header and subtracts the reservation from `fifo_free_count`. The unsigned count wraps, later room checks are skipped, and `pb.buffer++` runs past the 4 KiB system-memory push buffer into kernel memory. Can also hit the healthy internal GPU after a 25 s stall or one transient all-ones read. | P `nvkms-dma.h:161-187` (MakeRoom call 179, decrement 187); T `nvkms-dma.c:151-153, 172-176, 224-229`; buffer size P `nvkms-types.h:78`. Also: T `nvkms-console-restore.c:770-773` jumps on loss straight into `nvShutDownApiHeads` (979-984), driving a modeset into the overrun; T `nvkms-dma.c:274-275` dereferences `core` before its NULL check at 289. | Unanimous blocker after round 2. |
-| **B2** | **Replug frees the shared RM client.** On a replug that matches a stale lost device, `AllocDevice` calls `nvReinitializeGlobalClientAfterGpuLost()`, which frees `nvEvoGlobal.clientHandle`. Every GPU's nvkms objects live under that one client, so this tears down the healthy internal GPU's display objects. | T `nvkms.c:1340-1371`, `6323-6355`; per-device allocation under the global client T `nvkms-rm.c:4500-4504`; global client allocation P `nvkms.c:6235-6281`. | Unanimous blocker. Whether *every* replug reaches it is uncertain (the RM group slot is likely reused, T `gpu_mgr.c:3214-3221`). |
-| **M1** | **Suspend/resume walk the lost device.** The lost `pDevEvo` stays in the device list. `nvKmsSuspend`/`nvKmsResume` walk all devices with no loss check and call head shutdown, which can push methods (→ B1) when the eGPU had active heads. | P `nvkms.c:6819` (`nvKmsSuspend`), `6856` (`nvKmsResume`); T `6937-6996`; T `FreeDeviceReference` loss branch never drops `allocRefCnt` (`nvkms.c:1585-1604`). | Confirmed by all three. Reachable as "dock drops with a monitor on it, then lid closed". |
-| **M2** | **In-flight compositor commits.** The surprise branch of `nv_drm_dev_unload` frees the KAPI device and runs `drm_mode_config_cleanup` without taking modeset locks or a DRM unplug barrier. A KWin commit can still use `nv_dev->pDevice`; a flip waiter sleeping on `list_empty(&nv_crtc->flip_list)` is not released by `wake_up_all`, and the CRTC can be freed under it. | T `nvidia-drm-drv.c:1065-1098`; T `nvidia-drm-modeset.c:506` (commit), `930-943` (flip wait). | Confirmed by all three. Blocker for the "eGPU is KWin primary" case. |
-| **#1569** | **NULL dereference on master drop** after removal. `nv_drm_master_drop` has no guard; with `hasFramebufferConsole == false` it calls `releaseOwnership(NULL)`, and KAPI `ReleaseOwnership` dereferences `device` at once. | P `nvidia-drm-drv.c:1189` (`nv_drm_master_drop`), P `nvkms-kapi.c:995` (`ReleaseOwnership`); T `nvidia-drm-drv.c:1241-1283`, T `nvkms-kapi.c:1067-1079`. Same pattern for `grabOwnership(NULL)` via `__nv_drm_master_set` (P `nvidia-drm-drv.c:1103`). | Unfixed by patch 160. Severity on our `fbdev=1` setup is split (section 3); fix it either way. |
-| **Late callbacks** | **Post-removal use of freed KAPI state** from asynchronous paths: the plane in-fence callback `__nv_drm_plane_fence_cb` signals a display semaphore through `nv_dev->pDevice` (dma-fence callback context); PRIME `vunmap` passes a NULL or stale device to the GC6 refcount; semaphore-surface paths re-read `pDevice` after their entry guard; PRIME/semsurf contexts are freed without unregistering NVKMS callbacks. Also: lockless `READ_ONCE(pDevice)` checks with no exclusion against `nvKmsKapiFree`. | P `nvidia-drm-modeset.c:168` (fence callback, registered at 291); T `nvidia-drm-modeset.c:166-180` → T `nvkms-kapi-notifiers.c:300-318`; T `nvidia-drm-gem-nvkms-memory.c:344-363` → T `nvkms-kapi.c:2113-2125`; T `nvidia-drm-fence.c:990, 1074, 1131`, `225-232`, `1161-1172`; T `nvidia-drm-drv.c:1086-1094`. | Confirmed by all three. |
-| **M3** | **Removal tracking only for external GPUs.** Patch 160 bounds the usage-count wait (10 × 500 ms external, 120 × 500 ms otherwise) but pins the `pci_dev` and tracks late puts only when `is_external_gpu`. A non-external GPU forced out after 60 s leaks its state, and a later keyed put can decrement a *replugged* device with the same key. | T `nv-pci.c:1715-1716`, `1726-1804`; T `nv.c:1257-1322`. | Confirmed by all three. Our internal GPU is non-external, so this matters for the internal drops. |
+## Commit B: 19 rounds, ending unanimous (2026-12-31)
 
-### Other confirmed problems in patch 160 (not taken)
-- **`nv_system_pm_lock` bypass** in deferred close. The premise in its comment is false: nothing in the removal path
-  holds that lock; only system suspend does. The bypass removes exclusion during suspend. T `nv.c:2476-2510`,
-  `2540-2574`; writer at T `nv.c:5339-5355`.
-- **`intr.c` writes `PDB_PROP_GPU_IS_LOST`** on an all-ones `PMC_BOOT_0` read with no device filter. T `intr.c:146-164`,
-  `1663-1678`. Severity split (major vs minor); no benefit either way. Dropped.
-- **Unguarded `GetPerOpenDev` ioctls** after `pDevEvo` invalidation. Count split (33 or 34 of 41 call sites vs
-  "overstated"); all agree the fix is a central guard that also rejects "lost but not NULL". T `nvkms.c:270` and callers.
-- **UVM**: patch 160 uses `pci_channel_offline()`, which is also true for a *frozen* (recovering) AER channel, so
-  transient AER would be treated as loss. T `uvm_gpu_isr.c:67-80`, `uvm_gpu_semaphore.c:853-875`.
-- **GEM early return skips `iounmap`/`vunmap`** (leak), T `nvidia-drm-gem-nvkms-memory.c:52-56`.
-- **`DeviceIdAlreadyPresent`** dereferences `pDevEvo` without a NULL check after invalidation, T `nvkms.c:245-261`.
+The numbered review history runs through round 19, with an extra confirmation labeled 5b. Early approvals were
+followed by fresh findings; “approved” at an intermediate round did not end review.
 
-### Recommended path (adopted)
-A fresh patch on pristine 620.85.02, about 520-860 changed lines (Codex), 650-750 (AGY), "a subset of 160's nvkms +
-drm + glue hunks plus fixes" (Opus):
-1. nvkms fail-fast for a lost GPU, with explicit failure propagation so a failed submission writes nothing (fixes B1).
-2. No global-client reinit on replug; free only the lost device's own objects (fixes B2).
-3. DRM loss-specific teardown with #1690-style lifetimes: DRM-managed release, `drm_dev_enter/exit` around readers,
-   late callbacks and master drop (fixes M2, #1569, late callbacks).
-4. Lost devices skipped in suspend/resume (fixes M1).
-5. Linux removal tracking with a bounded usage-count wait, for every GPU (fixes M3).
-6. Procfs reporting of the external flag (AUR 220), and a per-device override only if needed.
-- Optional: PR #1688 (RM log storms). Deferred: RM and UVM guards, PM-lock change, `intr.c` change.
+| Rounds / fix names | What changed |
+|---|---|
+| 1–3, T1–T3 then F1–F3 | Initial implementation; round 2 rejected that revision while retaining the design. F1 repaired NVKMS reservations/failure propagation and healthy traces; F2 covered DRM readers, callbacks and cleanup; F3 covered retired generations, native-export lifetimes and probe deferral. Tests compare healthy controls with stock. |
+| 4, G1–G3 | Ring-wrap/partial-publication handling, generation identity/probe races, revoke and DRM teardown ordering. Temporary PUT staging was later removed. |
+| 5/5b, H1–H3 | Join teardown before `.remove` returns, isolate callback registrations by generation, diagnose slow preparation, and address allocation/unplug lifetimes. A reserved removal stack was later removed as unnecessary. |
+| 6–7, H5–H6 | Set Linux >= 7.0 floor and remove legacy fallbacks; add the load-time switch. Restore stock transient all-ones polling and gate loss workqueue allocation on the switch. Round 7 ended unanimous before Fable's fresh pass. |
+| 8, J1 | Fable A1: orderly fbdev unregister before unplug. A2: balance suspend for the lost registration. A3: remove staged PUT batching and match stock PUT timing. Also remove the dead reserved stack. |
+| 9, J2 | Break procfs-PM/lost-teardown lock cycles; use loss-safe cleanup and avoid flushing the shared queue on lost close. |
+| 10, J3–J5 | J3: retry KAPI PM waits, avoid freezer/reader deadlock and drain per-device readers. J4: revoke native-export CPU mappings. J5: invalidate dynamic importers and handle delayed unmaps. |
+| 11, L1 | Attempt to retain BAR mappings and retry replug after static-importer release. Complexity and indefinite waits prompted the M-series simplification; BAR holds/rescans were removed. |
+| 12, M1 | Refuse static native-VRAM importers on removable GPUs. Replace BAR-resource retention with an admission policy; the temporary pinned-importer override did not survive later review. |
+| 13, M2 | Share a 30 s importer/fence budget with periodic warnings; check fences even after the last mapping disappears. Residual late-DMA risk accepted by the user. |
+| 14, M3 | Drop the pin override, pin callbacks and indefinite waits; own the reservation, sample fences after unmap and notify asynchronously. |
+| 15, M4 | Separate notifier/revoke queues, close final-release admission and preserve stock NVIDIA-importer refusal. A fault-based mmap experiment was rejected by all three reviewers. |
+| 16, M5 | Restore stock eager mmap, cache protections and mmap-time errors; bounded publication checks followed by a zap. Cover release immediately after PCI disconnection. |
+| 17, M6 | Per-export PCI device reference through the last callback; orderly detach stops later loss latching on an old binding. Unanimous approval. |
+| 18, M7 | Fable N1: gate static-importer refusal on the switch. N2: restore stock RM import/release locking calls. N3: skip GPU-dependent revoke cleanup after RM shutdown, log and still drain exports. |
+| 19, M8 | Capture the allocator-specific range free while RM is live, then free owned arrays on N3's skip path without a dead GPU dereference. All three committee reviewers approved; Fable's confirmation also approved. |
 
-## 2. Review 2 ("item 3"): PR #981 and how classification fits with the removal fix
+Fable's first pass found **A1–A3**, all fixed by J1. Its second pass found **N1–N3**, fixed by M7 and completed by
+M8's range-array leak fix. N4–N8 were documentation/testing/portability follow-ups: active-flip procfs sleep tests,
+precise wait bounds, shared DRM budget, section/i_mmap/API porting notes, and documentation of the M-series policy.
+These now appear in [`design.md`](design.md), [`test-plan.md`](test-plan.md) and [`CONTEXT.md`](CONTEXT.md).
 
-PR #981 adds Thunderbolt detection to mark a GPU external, plus GSP timeout and polling changes.
+The final B retains accepted residual risks: late peer DMA and an unpublished eager mmap after deadline expiry,
+internal drains that depend on calls returning, and loss detected after an orderly-removal decision. The 30 s
+deadline covers importer/fence/publication waits, not total `.remove` duration. Preserve stock and use logs to
+guide any further change; see the [guiding principle](design.md#guiding-principle).
 
-### Verdict (unanimous)
-- **Do not port #981.** Replace it with a small, classification-only commit **A** (our patch 0002).
-- Drop #981's stability changes. They are orthogonal to the 12-30 freeze and to the Gen4 drops:
-  - 4× GSP RPC timeouts (6→24 s graphics, 45→180 s compute). They apply before the external flag is set and leak into
-    global thread-state timeouts, so they can hit the internal GPU (P `thread_state.c:1148-1176`).
-  - Polling "yields": un-gated 1-jiffy sleeps on both GPUs.
-  - A ~1 s busy-wait retry on GPU loss, partly in hard-IRQ context. There `nv_delay_us` refuses delays above 20 ms
-    (P `kernel-open/common/inc/nv-time.h:37,81-89`), so the backoff really waits about 31 ms while its log claims 1023 ms.
-  - A BAR retry that rechecks cached resources.
-- **#981's detector cannot work as written.** Its conftest uses `offsetof(struct pci_dev, is_thunderbolt)` on a
-  bit-field (`include/linux/pci.h:493`), which C forbids, so the feature test always fails and the detector compiles
-  out. The conftest hunk also lands in the wrong place on 620.85.02. Several hunks misapply.
+## Commit A: 12 rounds and narrowing
 
-### Detection design for commit A
-- **Measured:** bridge 02:00.0 (8086:5786), the GPU's parent, carries the Intel Thunderbolt VSEC (ID 0x1234, twice).
-- **Code:** Linux sets `pdev->is_thunderbolt` when it finds that VSEC (`set_pcie_thunderbolt()` in
-  `drivers/pci/probe.c`, cited by Codex for v7.4 at 1600-1608). `pci_is_thunderbolt_attached()` is a `static inline`
-  in `include/linux/pci.h:2914-2926` (7.4 headers) that checks the device and each upstream bridge. No export needed.
-- **Inference:** it will return true for the eGPU and false for the internal GPU (whose parent is AMD root port 00:03.1
-  with no Thunderbolt ancestor). A log line confirms it on the first boot.
-- Keep the stock GSP check (`RmCheckForExternalGpu`, P `osinit.c:489`, used at 1348) as a fallback: external if
-  either says so.
-- Rejected: a "removable + HotPlug" rule. It would false-positive, because the internal GPU's root port 00:03.1 is
-  also `HotPlug+ Surprise+`.
-- Report the result in `/proc/driver/nvidia/gpus/*/information` (AUR 220 idea).
+| Rounds / fix names | Decision and reason |
+|---|---|
+| 1–3, K1–K3 | The initial topology/override policy exposed connected devices with live references to early teardown. K1 added tracked orderly removal, K2 added NVKMS detach/suspend balance, and K3 closed admission before generation capture. These are historical fixes, absent from final A. |
+| 4–5, KP/KQ | Rebuilt the larger A on B's changed policy, then limited admission closure to the intended tracked/lost cases. |
+| 6–8, KR/KS/KT/KU | Restore stock policy with the switch off; repair an orderly-detach marker; keep PCI external policy at the stock GSP verdict with the switch on too; investigate the sticky loss flag caused by the broader RM property. |
+| 9, KV | Keep RM external policy stock by default: the broader property also changes platform power/thermal handler loading on healthy GPUs. Only a temporary explicit override remained. |
+| 10, KW | Preserve stock set-on-positive behaviour across adapter re-init; restore the stock legacy GPU-loss condition. |
+| 11, reduced A / KX | Fable recommended measuring the stock verdict before carrying K1–K3/KQ. The read-only query returned NOT external for the target bridge, so that code would not run there. Drop the tracked orderly-removal extension and archive it as `commit-a2-full-k123`. Restore stock property write semantics. |
+| 12, KY | Remove `RmForceExternalGpu` entirely. Even opt-in property changes reached sticky loss flags, inaccessible-GPU BAR checks and the platform request handler, with cases worse than stock. Final A is reporting only; the recorded Codex and AGY confirmation verdicts are APPROVE. |
 
-### Scope of commit B, revised (unanimous)
-- B handles **all** surprise removals, independent of classification, gated on `pci_dev_is_disconnected()`
-  (7.4 `include/linux/pci.h:2748`). Orderly unbind and transient AER recovery keep the stock behaviour.
-- Reason: all internal-GPU drops go through pciehp "Link Down" + "Card not present" → Xid 79, and show the same hang
-  (see [`findings.md`](findings.md#5-the-same-signature-on-the-internal-gpu-drops)).
-- Caveat (Codex): an Xid-only event with no pciehp removal never enters this path.
+Fable also reviewed the larger and reduced A designs. The final notice-label cleanup uses **`stock=`**, not the
+`gsp=` spelling in intermediate briefs. B's final prototype cleanup is incorporated in the exported history.
 
-### Commit order
-- **B first** (or together with A). **Never A alone**: marking the eGPU external skips the stock usage-count wait,
-  which without B's lifetime handling exposes the stock post-removal use-after-free paths.
+Final A caches topology/removability, reports **stock OR Thunderbolt**, and adds `External GPU:` and
+`External GPU policy:` in procfs. It changes neither the RM property nor `nv->is_external_gpu` beyond stock's
+positive GSP check. It leaves PCI removal/shutdown as B plus stock. No override exists in the shipped patches.
+The original “never A alone because it changes policy” warning no longer describes A; B then A remains the supplied
+application/test order.
 
-## 3. Split opinions and how they were settled
+Round 12 accepted diagnostic limitations: the first notice can differ from a later classification attempt, procfs
+report/policy reads are not an atomic pair, and some initialization paths leave `Unknown`. Tests do not model all
+those concurrent observations. Patched-driver hardware testing and performance/power comparisons remain pending.
 
-| Topic | Positions | Settled as |
-|---|---|---|
-| #1569 on `fbdev=1` | Opus: with `fbdev=1` the direct NULL call is not taken; found no crash on our config. AGY: crashes regardless. Codex: the NULL path exists without fbdev ownership, and the fbdev path still lacks cleanup exclusion. | Fix both paths (`fbdev=0` and `=1`); test both. |
-| What to do on an all-ones read or timeout | AGY: latch `gpuLost` on any such event. Opus: latch and reset the push-buffer pointer and count. Codex: refuted both; one inaccessible read is not proof of loss, and resetting the ring can overwrite live contents. | An all-ones read **aborts the current submission only**. The irreversible loss flag is set only by the PCI loss predicate or the removal notification. A healthy-but-slow GPU keeps stock waiting. See [`design.md`](design.md). |
-| AUR 170 (force external, per device) | Opus, AGY: needed, because 160's tracking is external-only. Codex: only if native detection fails. | Moot for B (tracking covers all GPUs). For A: an override key with auto / force on / force off, inert by default. |
-| AUR 200 (ReBAR failure non-fatal) | AGY: take it. Opus: unsafe (keeps probing with unassigned BARs, P `nv-pci.c:556-557`). Codex: only for a seen failure. | Excluded. |
-| `intr.c` loss write | AGY: major. Opus: minor (RM's register-read sanity check already marks loss). | Dropped. |
-| Size of the fresh patch | 520-860 (Codex), 650-750 (AGY), unmeasured (Opus). | Not a target; the code is authoritative. |
-| Override ordering in A | Opus: override first (force on/off), then Thunderbolt, then GSP. Codex: no override needed for this dock. | Override first, values 0/1/2; any other value = auto + warning. |
+## Sources and credits
 
-## 4. Why we wrote our own patch
+The summary was checked against local review briefs for B rounds 3–19 (including 5b), B Fable passes/confirmations,
+A rounds 2–12 and its Fable briefs, plus final round-1 verdict files and the exported commit messages/diffs.
+Historical proposals are described as such; the raw archives are not public dependencies.
 
-1. **Correctness.** AUR 160 carries confirmed memory-safety blockers (B1, B2, M1, M2, #1569, late callbacks, M3).
-   Fixing them in place touches most of its hunks anyway.
-2. **Healthy behaviour must not change.** 160 changes paths on healthy systems: the PM-lock bypass, `nvidia_ctl_open`
-   gating, the unscoped `intr.c` write, Xid suppression, RTD3 policy and UVM treatment of transient AER. Our rule: every
-   new path is gated on confirmed physical loss of *that* device.
-3. **Better bases exist.** PR #1690 already solves the nvidia-drm lifetime cleanly (DRM-managed release,
-   `drm_dev_enter/exit`); PR #1688 targets the RM log storm without setting loss flags in `intr.c`.
-4. **Portability.** A small patch at a few choke points is easier to carry to the next driver drop and to review
-   again. See [`CONTEXT.md`](CONTEXT.md#porting-to-a-new-driver-version).
-5. **The internal GPU.** 160's tracking is external-only; our most frequent failure is the internal GPU.
-
-Credits: the design reuses ideas and some code from PR #985 (bdandy), PR #1690 and PR #1688 (PM-yanmao), PR #984 and
-PR #981 (roger-pmta).
+Upstream references: [PR #985](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/985),
+[PR #1690](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1690),
+[PR #1688](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1688),
+[PR #984](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/984) and
+[PR #981](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/981). These are historical design references, not
+claims about their current merge status. Credits to bdandy, PM-yanmao and roger-pmta for reused ideas and code.

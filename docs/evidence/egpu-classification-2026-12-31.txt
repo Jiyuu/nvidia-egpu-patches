@@ -1,0 +1,5 @@
+# Stock 620.85.02 read-only RM query, 2026-12-31. Source: local raw logs.
+# No positive control. All displayed RM statuses are zero.
+0000:64:00.0 gpuInstance=0 dev_alloc=0x0 subdev_alloc=0x0 get_info=0x0 SURPRISE_REMOVAL_POSSIBLE(rm_external)=NO
+0000:03:00.0 gpuInstance=1 dev_alloc=0x0 subdev_alloc=0x0 get_info=0x0 SURPRISE_REMOVAL_POSSIBLE(rm_external)=NO
+02:00.0 PCI bridge [0604]: Intel Corporation JHL9480 Thunderbolt 5 80/120G Bridge [Barlow Ridge Hub 80G 2023] [8086:5786] (rev 85)

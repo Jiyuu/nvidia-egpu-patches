@@ -1,8 +1,9 @@
 # Evidence
 
 Sanitized raw excerpts that back the claims in [`../findings.md`](../findings.md). Every file here was produced by a
-script in [`tools/`](tools/). Nothing in these files was typed in by hand: counts, intervals and durations are computed
-by the scripts.
+script or selection/counting pass over local raw logs. The original 12-30 extraction tools live in
+[`tools/`](tools/). Counts, intervals and durations are computed from the retained data; interpretation is labeled
+separately in the findings and timelines.
 
 ## Files
 
@@ -11,6 +12,9 @@ by the scripts.
 | `incident-2026-12-30-kernel.log` | Kernel journal of the eGPU incident, 09:45:55 to 09:52:30, deduplicated. Includes the hung-task report at 09:52:16 with the stuck pciehp thread's stack. | `extract_incident.py` |
 | `incident-2026-12-30-timeline.txt` | First time of each key event (dock drop, Xid 79, nvidia-drm removal, dock re-authorization, first loop line, hung task) and its offset from the pciehp "Link Down", to microseconds. | `incident_timeline.py` |
 | `incident-2026-12-30-compositor.txt` | Every KWin log line from the incident to the end of that boot. | `extract_compositor.py` |
+| `incident-2026-12-31-kernel.log` | Second dock-power incident on stock: drop/removal, TB rediscovery, first three and last progress errors; total 357. | Selected from saved local raw logs; count/median computed. |
+| `incident-2026-12-31-timeline.txt` | Second-resolution local timeline, runnable pciehp/KWin process snapshot and KWin primary-removal line; separates user observations from stack inference. | Parsed timestamps and computed offsets/counts from local raw logs. |
+| `egpu-classification-2026-12-31.txt` | Stock RM external-property replies: NO on internal GPU and RTX 5090 behind 8086:5786; zero displayed statuses, no positive control. | Sanitized copy of read-only query output. |
 | `drop-signatures.tsv` | One row per GPU drop found in the retained journal (7 internal-GPU drops, 2 eGPU drops): versions, Xid 79, loop counts and intervals, hung-task holder and its state, re-enumeration. | `drop_signature.py` |
 | `drop-signatures-summary.txt` | How many drops share each part of the signature. | `summarize_signatures.py` |
 | `internal-drop-2026-11-22.txt` | Lines from the private investigation notebook of the internal-GPU drops: live state, task stacks taken while wedged, ring buffer. | `extract_internal_drop_notes.py` |
@@ -46,6 +50,17 @@ power loss. The eGPU slot 00:01.1 also logs "Link Down" at every boot and plug-i
 those rows need a start time.
 
 ## Sanitizing
+
+The 12-31 files use a saved capture rather than the current journal boot offset. Select only Link Down, Card not
+present, Thunderbolt disconnect/rediscovery, Xid 79, DRM removing/unloading and progress-error messages; remove the
+hostname column and normalize the date to `2026-12-31`. Retain the first three and last progress errors and count all
+matching errors before deduplication. Parse local times to compute offsets from 14:00:24 and the median interval.
+Select only the pciehp and KWin process rows and KWin's primary-GPU-removal message for the timeline. Copy only BDF,
+query statuses/verdicts and bridge identity for the classification evidence; no GPU UUIDs or serials are needed.
+
+The saved kernel capture runs through **14:30:09** and contains **357** progress errors (355 through 14:29:59), median
+interval **5 s**. The original “357 by 14:29” note rounded the capture time. This incident is not appended to the
+historical nine-drop TSV or its summary; their totals remain reproducible for their original dataset.
 
 `tools/kjournal.py` holds the rules. It removes the hostname column and UTC offset. It replaces "Hardware name" values,
 MAC addresses, USB serial numbers, GPU UUIDs, IPv4 addresses, the hostname and every term in the private terms file
