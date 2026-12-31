@@ -19,10 +19,10 @@ Why these patches exist: [`findings.md`](findings.md). Why not PR #985 or #981 a
 
 ## 1. Hard rules (both patches)
 
-1. **Healthy behaviour must not change.** Every new path is gated on confirmed physical loss of *that* device.
-   Orderly unbind, `rmmod`, suspend/resume and transient AER recovery keep the stock behaviour.
-2. **All GPUs, not only external ones.** Removal tracking and the bounded wait apply to internal GPUs too: the internal
-   GPU's drops wedge the same way ([`findings.md` section 5](findings.md#5-the-same-signature-on-the-internal-gpu-drops)).
+1. **Healthy behaviour must match stock.** The confirmed-loss teardown applies only to the device that
+   physically disappeared. Orderly unbind, `rmmod`, suspend/resume and transient AER recovery keep stock behaviour.
+2. **All GPUs, including internal GPUs.** Removal tracking applies to both. An internal GPU drop can wedge the
+   system in the same way ([`findings.md` section 5](findings.md#5-the-same-signature-on-the-internal-gpu-drops)).
 3. **Fix the committee blockers, do not carry them over:** B1, B2, M1, M2, #1569, late callbacks, M3.
 4. **Not taken from AUR patch 160:** the `nvidia_ctl_open` gating, the `nv_system_pm_lock` bypass, the `intr.c`
    `PDB_PROP_GPU_IS_LOST` write, Xid suppression, RTD3/GC6 policy changes, UVM changes, and the hotplug script, udev
@@ -37,14 +37,13 @@ Why these patches exist: [`findings.md`](findings.md). Why not PR #985 or #981 a
 
 Everything in 0001 hangs off one question: **is this device physically gone?**
 
-- **Helper in nvidia.ko**, e.g. `nv_pci_dev_is_lost(pdev)`:
-  - `pci_dev_is_disconnected(pdev)` when the kernel has it (conftest; public inline in `include/linux/pci.h` on 7.4,
-    line 2748);
-  - else `pdev->error_state == pci_channel_io_perm_failure`.
-  - **Never** bare `pci_channel_offline()`: it is also true for the *frozen* state of transient AER recovery.
+- On Linux 7.0 and later, `nv_pci_dev_is_lost(pdev)` uses `pci_dev_is_disconnected(pdev)`. Setting
+  `NVreg_EnableSurpriseRemoval=0` disables the predicate. A frozen channel during transient AER recovery remains
+  eligible for stock recovery.
 - pciehp sets this state before it calls the driver's remove when the slot reports "Card not present"
   (`pci_walk_bus(parent, pci_dev_set_disconnected, NULL)` in `pciehp_unconfigure_device`).
-- **An all-ones (0xFFFFFFFF) read in nvkms aborts the current submission only.** It does not latch anything.
+- **An all-ones (0xFFFFFFFF) GET or notifier read keeps an NVKMS wait active.** A subsequent successful
+  read can complete the wait. Confirmed GPU loss aborts it.
 - **The irreversible per-device `gpuLost` flag** is set only:
   - by a new nvidia.ko â†’ nvidia-modeset notification "GPU <id> is lost", called in `nv_pci_remove_helper` **before**
     `nvidia_modeset_remove` when the predicate is true; or
@@ -64,21 +63,18 @@ Files: `src/nvidia-modeset/**`, `kernel-open/nvidia-modeset/**`, the nvidia.ko â
   table (`nvKmsKapiGetFunctionsTableInternal`) for nvidia-drm. Both copies of `nvkms-kapi.h` stay identical.
 - **Per-device `gpuLost`** in `NVDevEvoRec`, published under the right lock **before** any console restore or head
   shutdown.
-- **B1, failed reservation = no writes.** When `nvEvoMakeRoom` cannot reserve room (no room, all-ones GET, NULL core,
-  timeout on a lost device, device lost):
-  - suppress the method header, **every** payload write (`nvDmaSetEvoMethodData` writes independently of the method
-    start), the `fifo_free_count` decrement, and the PUT update / kickoff for that submission;
-  - propagate the failure through both boundaries: the method start, and the core-notifier wait wrapper (whose result
-    the stock code discards);
-  - fix `EvoCheckNotifier`'s dereference of `core` before its NULL check;
-  - result: no out-of-bounds write and no count underflow are possible, and the ring invariants hold;
-  - a healthy-but-slow GPU keeps the stock wait unless the device is lost.
+- **B1, failed reservation.** Reserve space for each complete method before writing its header or payload.
+  Propagate failure at the method and kickoff boundaries and through the core notifier wait. An unsubmitted
+  suffix is discarded back to the last hardware PUT. PUT writes made before loss keep stock ordering and timing,
+  including ring wraps and tail kicks. A slow GPU continues waiting for progress until loss is confirmed.
 - **Console restore:** `nvEvoRestoreConsole` returns before `nvShutDownApiHeads` when the device is lost.
 - **B2, never touch the global client:** the root/global RM client is allocated, freed and reset only in the stock
   global init/unwind/unload. Lost-device teardown frees only that device's own handles and subtree.
   `nvFindDevEvoByDeviceId` never returns a retired object. There is **no** `nvReinitializeGlobalClientAfterGpuLost`.
 - **M1:** `nvKmsSuspend` and `nvKmsResume` skip a lost device before its first hardware call. The retained lost
   object still reaches last-reference cleanup (`FreeDeviceReference` frees on the last reference).
+  If PCI removal detaches a GPU while suspended, it balances that GPU's suspend notification for its matching
+  NVKMS registration so the surviving GPUs can resume.
 - **Central guard:** `GetPerOpenDev` and `DeviceIdAlreadyPresent` reject `pDevEvo == NULL || gpuLost`, except for
   free/close, which must still work.
 
@@ -93,14 +89,16 @@ Files: `kernel-open/nvidia-drm/**`, the conftest.
      admitted readers (stock `nv_drm_remove` already calls `drm_dev_unplug`). Otherwise a commit sleeping in the flip
      wait inside a reader section would hold up the barrier.
   2. A woken commit or flip exits or cancels safely. The wait predicate includes the loss flag or
-     `drm_dev_is_unplugged()`.
+     `drm_dev_is_unplugged()`. After admitted readers drain, drop the scanout framebuffer references in software
+     for client unregister.
   3. Drain asynchronous callbacks (plane fence, PRIME, semaphore surface) before mode-object cleanup and before the
      KAPI device is freed.
   4. Skip `drm_atomic_helper_shutdown` and `releaseOwnership`/console restore **on loss only**.
   5. Host-side cleanups (`iounmap`, `vunmap`/PRIME unmap, LUT surface pool) still run. A comment names who owns each
      one when KAPI access is denied.
-- Orderly shutdown and ownership release stay as stock. Kernels without `drm_dev_enter` get a defined reader
-  exclusion through a conftest fallback.
+- On orderly PCI removal, unregister DRM clients before `drm_dev_unplug()` so the fbdev remove-fb worker can reach
+  the stock atomic commit while admission is open. The driver then performs its stock shutdown and ownership
+  release.
 - **#1569:** `master_drop` with NULL private or KAPI state must not dereference it, on both the `fbdev=0` and the
   `fbdev=1` path. Same for `master_set`.
 - **Late callbacks:** guard `__nv_drm_plane_fence_cb`, PRIME vmap/vunmap and the semaphore-surface re-reads.
@@ -110,21 +108,18 @@ Files: `kernel-open/nvidia-drm/**`, the conftest.
 Files: `kernel-open/nvidia/**`, `nv-linux.h`, `nv-proto.h`, optionally one named helper in `osapi.c`.
 
 - **Generation policy:** while an older removed *generation* of a device still holds references, a new probe with the
-  same key (`gpu_id` or UUID) returns **`-EPROBE_DEFER`**, and the driver core retries later. This is logged. It
-  prevents an old late `put` from decrementing the new device (M3).
+  same key (`gpu_id` or UUID) returns **`-EPROBE_DEFER`**, and the driver queues a retry when the old generation drains.
+  This prevents an old late `put` from decrementing the new device (M3).
 - The removed generation's `pci_dev` is pinned (`get_device`) until its last reference. Comments name which state
   survives detachment, who releases it, and which paths are valid after detachment.
-- **Bounded wait:** on confirmed loss with `usage_count != 0`, wait at most **30 s** (internal and external alike),
-  then continue the removal with the old generation tracked as above. A deadline controls the waiting; it does not
-  permit freeing anything still in use.
+- **Removal on confirmed loss.** Start revocation immediately and keep the retired generation tracked through
+  late references. The 30 s deadline is diagnostic only. Expiry logs a warning, and `flush_work()` waits without
+  a time limit for the worker to finish before PCI teardown.
 - Non-lost devices keep the stock behaviour, including the existing external-GPU exception.
 - Do not touch `nv_system_pm_lock` (no added or deleted lines), `nvidia_ctl_open`, or `intr.c`.
-- **Load-time marker:** `/proc/driver/nvidia/gpus/<bdf>/information` gains exactly the line
-  `Surprise-removal patch: 1`. The boot check uses it to detect an unpatched module
-  ([`CONTEXT.md`](CONTEXT.md#packaging-plan)).
-- Open point for review and test: deferred probes are retried when the driver core triggers a retry (for example
-  after another device binds). Whether a deferred replug is retried promptly once the old references drain, or needs
-  an explicit trigger, must be checked on hardware. **[inference]**
+- **Load-time marker.** `/proc/driver/nvidia/gpus/<bdf>/information` gains `Surprise-removal patch: 1` and
+  `Surprise-removal handling: enabled|disabled`. The boot check uses the first line to identify the patched module
+  ([`CONTEXT.md`](CONTEXT.md#packaging-plan)). The second line reports the runtime setting.
 
 ## 4. Patch 0002 (commit A): eGPU classification (task T4)
 
@@ -186,13 +181,13 @@ The unit test for this table is `tests/T4/run.sh` (a userspace copy of the decis
 | Endless `nvEvoMakeRoom` loop under `nvkms_lock` | Loss notification before `nvidia_modeset_remove`; restore/head shutdown skipped on loss; reservations fail on a lost device | T1 |
 | B1 push-buffer overrun | A failed reservation writes nothing and propagates failure | T1 |
 | B2 global client freed | Global client only in stock init/unload; per-device teardown only | T1 |
-| M1 suspend/resume on lost device | PM loops skip lost devices | T1 |
+| M1 suspend/resume on lost device | PM loops skip lost devices and removal balances pending suspend notifications | T1 |
 | `GetPerOpenDev` holes | Central guard, free/close exempt | T1 |
 | M2 in-flight commits, flip wait | Loss flag + wake before `drm_dev_unplug`; wait predicate includes loss | T2 |
 | #1569 master drop | NULL-safe master set/drop on both fbdev paths | T2 |
 | Late fence/PRIME/semsurf callbacks | Reader sections, drain before free | T2 |
 | M3 external-only tracking, stale keyed puts | Tracking for all GPUs; same-key probe deferred while old refs drain; `pci_dev` pinned | T3 |
-| Stock unbounded usage-count wait | 30 s bound on confirmed loss only | T3 |
+| Stock unbounded usage-count wait | Confirmed loss retires the generation immediately. The 30 s deadline diagnoses a slow revoke worker. | T3 |
 | Unpatched module goes unnoticed | `Surprise-removal patch: 1` in procfs | T3 |
 | #981 detector dead, timeouts leak | Function-call conftest; classification only | T4 |
 | Classification unknown | `External GPU:` in procfs + one log line per probe | T4 |
